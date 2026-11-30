@@ -52,6 +52,9 @@ export type {
   CursorDirection,
   CursorMeta,
   CursorPage,
+  JsonPathSegment,
+  JsonValueType,
+  JsonPathOptions,
 } from './types';
 
 export type {

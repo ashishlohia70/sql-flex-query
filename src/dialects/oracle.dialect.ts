@@ -1,6 +1,7 @@
-import { Dialect, DialectName } from '../types';
+import { DialectName, JsonPathSegment, JsonValueType } from '../types';
 import { BaseDialect } from './base.dialect';
 import { toPaginationNumber } from '../utils/helpers';
+import { jsonColumn, toDollarPath, validateJsonType } from '../utils/json-path';
 
 /**
  * Oracle Database dialect (12c+)
@@ -46,5 +47,12 @@ export class OracleDialect extends BaseDialect {
       return `ORDER BY (SELECT NULL) ${pagination}`;
     }
     return `${orderClause} ${pagination}`;
+  }
+
+  // JSON_VALUE (12c+) returns VARCHAR2 unless a RETURNING type is given.
+  // The path must be a literal here: Oracle does not accept a bind variable.
+  jsonExtract(column: string, path: JsonPathSegment[], type: JsonValueType = 'text'): string {
+    const returning = validateJsonType(type) === 'number' ? ' RETURNING NUMBER' : '';
+    return `JSON_VALUE(${jsonColumn(column)}, '${toDollarPath(path)}'${returning})`;
   }
 }

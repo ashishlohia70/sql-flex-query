@@ -124,8 +124,33 @@ export interface BuildOptions {
   cursor?: CursorPagination;
 }
 
+/** One step of a JSON path: a string is an object key, a number is an array index. */
+export type JsonPathSegment = string | number;
+
+/**
+ * SQL type of a value extracted from JSON. `'text'` compares as a string;
+ * `'number'` adds a numeric cast so GT/LT/BETWEEN and ORDER BY are numeric.
+ */
+export type JsonValueType = 'text' | 'number';
+
+export interface JsonPathOptions {
+  /** Defaults to `'text'`. */
+  type?: JsonValueType;
+}
+
 export interface Dialect {
   name: DialectName;
+  /**
+   * Returns a SQL expression for the scalar at `path` inside the JSON `column`.
+   * Optional: custom dialects without it can't be used with `jsonPath()`.
+   * `column` is raw SQL. `path` is written into the SQL text, so an
+   * implementation must validate it (the built-in ones do).
+   */
+  jsonExtract?(
+    column: string,
+    path: JsonPathSegment[],
+    type: JsonValueType,
+  ): string;
   placeholder(position: number): string;
   quoteIdentifier(identifier: string): string;
   paginationClause(page: number, size: number): string;

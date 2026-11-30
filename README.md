@@ -4,6 +4,12 @@
 
 **Write once, run on any SQL database** — PostgreSQL, MySQL, SQLite, SQL Server, Oracle, CockroachDB, Snowflake. Need another database? Extend `BaseDialect` to add custom dialect support (see below).
 
+**Built in, on all seven databases:**
+
+- 🚀 **[Cursor (keyset) pagination](#cursor-based-keyset-pagination)** — page 10,000 costs the same as page 1, and pages don't shift when rows are inserted. Next and previous cursors, mixed `ASC`/`DESC` sorts and the total count are handled for you.
+- 🧩 **[JSON column queries](#json-columns)** — filter, sort and select on values inside a JSON column with one call. No more remembering `#>>` vs `JSON_EXTRACT` vs `JSON_VALUE` vs `GET_PATH`.
+- 📦 **Zero dependencies**, with TypeScript types included.
+
 ## Supported Databases
 
 | Database    |
@@ -19,17 +25,17 @@
 ## Why sql-flex-query?
 
 ### The Problem
-Different SQL databases use different placeholder styles, identifier quoting, and pagination syntax:
+Different SQL databases use different placeholder styles, identifier quoting, pagination syntax, and JSON functions:
 
-| Database    | Placeholders | Identifier Quoting | Pagination     |
-| ----------- | ------------ | ------------------ | -------------- |
-| PostgreSQL  | `$1, $2`     | `"double quotes"`  | `LIMIT/OFFSET` |
-| MySQL       | `?`          | `` `backticks` ``  | `LIMIT/OFFSET` |
-| SQLite      | `?`          | `"double quotes"`  | `LIMIT/OFFSET` |
-| SQL Server  | `@p1, @p2`   | `[brackets]`       | `OFFSET/FETCH` |
-| Oracle      | `:1, :2`     | `"double quotes"`  | `OFFSET/FETCH` |
-| CockroachDB | `$1, $2`     | `"double quotes"`  | `LIMIT/OFFSET` |
-| Snowflake   | `?`          | `"double quotes"`  | `LIMIT/OFFSET` |
+| Database    | Placeholders | Identifier Quoting | Pagination     | Reading a JSON value |
+| ----------- | ------------ | ------------------ | -------------- | -------------------- |
+| PostgreSQL  | `$1, $2`     | `"double quotes"`  | `LIMIT/OFFSET` | `#>>`                |
+| MySQL       | `?`          | `` `backticks` ``  | `LIMIT/OFFSET` | `JSON_EXTRACT`       |
+| SQLite      | `?`          | `"double quotes"`  | `LIMIT/OFFSET` | `json_extract`       |
+| SQL Server  | `@p1, @p2`   | `[brackets]`       | `OFFSET/FETCH` | `JSON_VALUE`         |
+| Oracle      | `:1, :2`     | `"double quotes"`  | `OFFSET/FETCH` | `JSON_VALUE`         |
+| CockroachDB | `$1, $2`     | `"double quotes"`  | `LIMIT/OFFSET` | `#>>`                |
+| Snowflake   | `?`          | `"double quotes"`  | `LIMIT/OFFSET` | `GET_PATH`           |
 
 Maintaining separate queries for each dialect is error-prone and hard to maintain.
 
@@ -39,6 +45,7 @@ Maintaining separate queries for each dialect is error-prone and hard to maintai
 - ✅ Identifier quoting (`"col"` → `` `col` `` → `[col]`)
 - ✅ Pagination syntax (`LIMIT/OFFSET` vs `OFFSET/FETCH`)
 - ✅ Cursor-based (keyset) pagination for large or fast-changing tables
+- ✅ JSON column paths (`data.address.city`) as filterable, sortable columns
 - ✅ TypeScript type safety
 - ✅ Dynamic WHERE, ORDER BY, text search (OR conditions)
 - ✅ GROUP BY and HAVING support
@@ -57,6 +64,44 @@ Maintaining separate queries for each dialect is error-prone and hard to maintai
 | **Flexibility** | 🟢 High | 🟡 Medium | 🟢 High | 🔴 Low |
 
 **Choose sql-flex-query if**: You need multi-dialect support, want to use your existing SQL, value TypeScript types, and don't need built-in migrations.
+
+### A Taste of It
+
+**Infinite scroll without `OFFSET`.** Add one call for cursor pagination, then hand the rows back to get the next cursor:
+
+```javascript
+const result = new QueryBuilder("postgres")
+  .baseQuery(`SELECT /*SELECT_COLUMNS*/ FROM orders o /*WHERE_CLAUSE*/ /*ORDER_BY*/ /*LIMIT_CLAUSE*/`)
+  .columnMapper({ id: "o.id", createdAt: "o.created_at" })
+  .select(["id", "createdAt"])
+  .sortBy("createdAt", "DESC")
+  .sortBy("id", "DESC")
+  .cursorPaginate(20, { after: req.query.cursor })
+  .build();
+
+const { rows } = await pool.query(result.searchQuery, result.params);
+const page = buildCursorPage(rows, result);
+// { items, hasNextPage, hasPreviousPage, nextCursor, prevCursor }
+```
+
+**Query inside a JSON column.** Map a JSON path to a name once, then filter and sort on it like any other column:
+
+```javascript
+const h = dialectHelpers("postgres"); // or "mysql", "mssql", "oracle", ...
+
+new QueryBuilder("postgres")
+  .baseQuery(`SELECT /*SELECT_COLUMNS*/ FROM users u /*WHERE_CLAUSE*/ /*ORDER_BY*/ /*LIMIT_CLAUSE*/`)
+  .columnMapper({
+    city: h.jsonPath("u.data", ["address", "city"]),
+    age: h.jsonPath("u.data", ["age"], { type: "number" }),
+  })
+  .where({ key: "city", operation: "EQ", value: "Pune" })
+  .sortBy("age", "DESC")
+  .build();
+// WHERE (u.data #>> '{address,city}') = $1 ORDER BY (u.data #>> '{age}')::numeric DESC
+```
+
+Change the dialect name and the same code emits `JSON_VALUE(...)` for SQL Server and Oracle, `JSON_EXTRACT(...)` for MySQL, or `GET_PATH(...)` for Snowflake. Details: [Cursor-Based Pagination](#cursor-based-keyset-pagination) · [JSON Columns](#json-columns).
 
 ---
 
@@ -794,6 +839,82 @@ const result = buildQueries({
 
 ---
 
+## JSON Columns
+
+`dialectHelpers(dialect).jsonPath()` returns the SQL expression that reads one value out of a JSON column, written in the syntax of your database. Put the result in a `columnMapper`. The key then works everywhere a normal column does: `where`, `having`, text search, `orderBy`, `select` and cursor pagination.
+
+```javascript
+const { QueryBuilder, dialectHelpers } = require("sql-flex-query");
+
+const h = dialectHelpers("postgres");
+
+const result = new QueryBuilder("postgres")
+  .baseQuery(
+    `SELECT /*SELECT_COLUMNS*/ FROM users u /*WHERE_CLAUSE*/ /*ORDER_BY*/ /*LIMIT_CLAUSE*/`,
+  )
+  .columnMapper({
+    id: "u.id",
+    city: h.jsonPath("u.data", ["address", "city"]),
+    age: h.jsonPath("u.data", ["age"], { type: "number" }),
+    firstTag: h.jsonPath("u.data", ["tags", 0]),
+  })
+  .select(["id", "city", "age"])
+  .where([
+    { key: "city", operation: "EQ", value: "Pune" },
+    { key: "age", operation: "GT", value: 30 },
+  ])
+  .sortBy("age", "DESC")
+  .build();
+
+// result.searchQuery:
+// SELECT u.id AS "id", (u.data #>> '{address,city}') AS "city",
+//        (u.data #>> '{age}')::numeric AS "age"
+// FROM users u
+// WHERE (u.data #>> '{address,city}') = $1 AND (u.data #>> '{age}')::numeric > $2
+// ORDER BY (u.data #>> '{age}')::numeric DESC
+//
+// result.params: ['Pune', 30]
+```
+
+### Arguments
+
+| Argument       | Description                                                                                                   |
+| -------------- | ------------------------------------------------------------------------------------------------------------- |
+| `column`       | The JSON column, as raw SQL (for example `"u.data"`). It is inserted as written, like a `columnMapper` value. |
+| `path`         | An array. A string is an object key and a number is an array index: `["tags", 0]`.                            |
+| `options.type` | `"text"` (default) or `"number"`. Use `"number"` for numeric comparison and sorting.                          |
+
+Without `type: "number"` the value is text, so `GT 30` would compare strings and `"9"` would sort after `"30"`.
+
+### Generated SQL
+
+For `jsonPath("c", ["a", "b", 0])`:
+
+| Dialect             | `text`                                           | `number`                                    |
+| ------------------- | ------------------------------------------------ | ------------------------------------------- |
+| postgres, cockroach | `(c #>> '{a,b,0}')`                              | `(c #>> '{a,b,0}')::numeric`                |
+| mysql               | `JSON_UNQUOTE(JSON_EXTRACT(c, '$.a.b[0]'))` (\*) | `CAST(... AS DOUBLE)`                       |
+| sqlite              | `CAST(json_extract(c, '$.a.b[0]') AS TEXT)`      | `CAST(json_extract(c, '$.a.b[0]') AS NUMERIC)` |
+| mssql               | `JSON_VALUE(c, '$.a.b[0]')`                      | `CAST(JSON_VALUE(c, '$.a.b[0]') AS FLOAT)`  |
+| oracle              | `JSON_VALUE(c, '$.a.b[0]')`                      | `JSON_VALUE(c, '$.a.b[0]' RETURNING NUMBER)` |
+| snowflake           | `GET_PATH(c, 'a.b[0]')::STRING`                  | `GET_PATH(c, 'a.b[0]')::FLOAT`              |
+
+(\*) On MySQL the expression is wrapped in a `CASE` on `JSON_TYPE`, so that a JSON `null` becomes SQL `NULL` instead of the string `'null'`.
+
+### Rules and caveats
+
+- **The path is written into the SQL text, not bound as a parameter**, because Oracle does not accept a bound path. It is validated first: a key may contain only letters, digits and underscores, and an index must be a non-negative integer. Anything else throws. For a key such as `first-name`, write the expression yourself in the `columnMapper`.
+- **Don't pass client input as `column`.** It is raw SQL. Define the mapper in your code.
+- **Missing keys and JSON `null` are both SQL `NULL`**, so `NULL` and `NOT_NULL` work on them. Cursor pagination rejects `NULL` sort values, so only sort a cursor on keys that are always present.
+- **`number` precision:** exact on postgres, cockroach, oracle and sqlite; a double on mysql (8.0.17+), mssql and snowflake.
+- **A non-numeric value under `type: "number"`** raises an error on postgres, cockroach, mssql and snowflake. Other databases return `NULL` or `0`.
+- **MySQL compares extracted text case-sensitively** (it uses the `utf8mb4_bin` collation), and `ignoreCase` does not change that, because the MySQL dialect relies on the column's collation. Wrap the expression yourself: `` `LOWER(${h.jsonPath("u.data", ["city"])})` `` and pass a lowercase value.
+- **JSON booleans** read as text are `'true'` / `'false'`, except on SQLite where they are `'1'` / `'0'`.
+- **Scalars only.** A path that points at an object or array is not portable. Containment and key-exists operators are not provided.
+- **Indexes:** a filter on a JSON path needs an expression index (or generated column) on the same expression to avoid a full scan.
+
+---
+
 ## Dialect Helpers for INSERT / UPDATE / DELETE
 
 The `dialectHelpers()` factory provides dialect-aware utilities for building **INSERT**, **UPDATE**, **DELETE**, and custom queries — without prescribing a specific pattern. You get the building blocks; you compose the final SQL.
@@ -1008,6 +1129,8 @@ const result = buildQueries({
   dialect: 'mydialect',
 });
 ```
+
+To support `dialectHelpers().jsonPath()` in a custom dialect, add an optional `jsonExtract(column, path, type)` method that returns the SQL expression. `jsonPath()` validates the path before calling it, and throws a clear error if the method is missing.
 
 ### Using Custom Dialect Directly
 

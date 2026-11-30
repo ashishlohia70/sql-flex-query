@@ -1,6 +1,14 @@
-import { DialectName, ColumnMapper, Criteria, Dialect } from '../types';
+import {
+  DialectName,
+  ColumnMapper,
+  Criteria,
+  Dialect,
+  JsonPathSegment,
+  JsonPathOptions,
+} from '../types';
 import { createDialect } from '../dialects';
 import { getKey, addQuotesIfMissing, toPaginationNumber } from '../utils/helpers';
+import { jsonColumn, validateJsonPath, validateJsonType } from '../utils/json-path';
 import { prepareClause, prepareWhereClause } from '../builder/clause-builder';
 
 /**
@@ -156,6 +164,28 @@ export interface DialectHelperFunctions {
    * Transforms a value for case-insensitive comparison.
    */
   lowerValue: (value: string) => string;
+
+  /**
+   * Returns the dialect's SQL expression for the scalar at `path` inside a JSON
+   * column. Put the result in a `columnMapper`; the key then works in where,
+   * having, text search, orderBy, select and cursor pagination like any column.
+   *
+   * - `column` is raw SQL, inserted verbatim (e.g. `'u.data'`). Never pass client input.
+   * - `path`: strings are object keys (letters, digits, underscores), numbers are
+   *   array indexes. It is validated and written into the SQL text; no params are added.
+   * - `options.type`: `'text'` (default) or `'number'` for numeric comparison and sorting.
+   *
+   * Example:
+   *   const h = dialectHelpers('postgres');
+   *   h.jsonPath('u.data', ['address', 'city']);        // (u.data #>> '{address,city}')
+   *   h.jsonPath('u.data', ['age'], { type: 'number' }); // (u.data #>> '{age}')::numeric
+   *   h.jsonPath('u.data', ['tags', 0]);                // (u.data #>> '{tags,0}')
+   */
+  jsonPath: (
+    column: string,
+    path: JsonPathSegment[],
+    options?: JsonPathOptions
+  ) => string;
 }
 
 /**
@@ -266,5 +296,22 @@ export function dialectHelpers(dialectName: DialectName): DialectHelperFunctions
     lowerFunction: (column: string) => dialect.lowerFunction(column),
 
     lowerValue: (value: string) => dialect.lowerValue(value),
+
+    jsonPath: (
+      column: string,
+      path: JsonPathSegment[],
+      options?: JsonPathOptions
+    ) => {
+      // Validate before any dialect sees them: custom dialects may interpolate as-is.
+      const checkedColumn = jsonColumn(column);
+      const checkedPath = validateJsonPath(path);
+      const type = validateJsonType(options?.type);
+      if (typeof dialect.jsonExtract !== 'function') {
+        throw new Error(
+          `Dialect "${dialect.name}" does not support JSON path extraction. Implement jsonExtract().`
+        );
+      }
+      return dialect.jsonExtract(checkedColumn, checkedPath, type);
+    },
   };
 }
