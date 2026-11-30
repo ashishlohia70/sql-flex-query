@@ -40,6 +40,7 @@ const SCHEMA = `
     score INTEGER NOT NULL, created_at TEXT NOT NULL
   );
   CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount INTEGER NOT NULL);
+  CREATE TABLE profiles (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
 `;
 
 const DEPARTMENTS = [
@@ -84,6 +85,44 @@ const ORDERS = Array.from({ length: 200 }, (_, i) => ({
   amount: (i * 13) % 60,
 }));
 
+// JSON documents, hand-written to hit the cases where JSON differs from a plain column:
+// - age: a number, a number stored as a string ("45"), a fraction (30.5), a tie (30, 30)
+//   and a single digit (9), which sorts and compares differently as text
+// - address.city: mixed case, and missing (id 4)
+// - nickname: a JSON null (id 2), missing (ids 3, 6), present otherwise
+// - zip: a JSON number that is compared as text
+// - tags: arrays of different lengths, including empty
+const PROFILES: { id: number; data: Record<string, any> }[] = [
+  { id: 1, data: { age: 34, address: { city: 'Pune' }, nickname: 'Al', tags: ['admin', 'ops'] } },
+  { id: 2, data: { age: 30, address: { city: 'Delhi' }, nickname: null, tags: ['dev'] } },
+  { id: 3, data: { age: '45', address: { city: 'pune' }, tags: [] } },
+  { id: 4, data: { age: 9, address: {}, nickname: 'D', tags: ['dev', 'ops'] } },
+  { id: 5, data: { age: 30.5, address: { city: 'Mumbai' }, nickname: 'Evie', tags: ['ops'] } },
+  { id: 6, data: { age: 30, address: { city: 'Pune' }, zip: 411001, tags: ['dev'] } },
+];
+
+// What each mapped JSON key should yield per row, derived in JS (not by SQL).
+const PROFILE_ROWS = PROFILES.map(({ id, data }) => ({
+  id,
+  city: (data.address.city ?? null) as string | null,
+  age: Number(data.age),
+  nickname: (data.nickname ?? null) as string | null,
+  zip: data.zip === undefined ? null : String(data.zip),
+  firstTag: (data.tags[0] ?? null) as string | null,
+}));
+type ProfileRow = (typeof PROFILE_ROWS)[number];
+
+const PROFILES_BASE = `SELECT /*SELECT_COLUMNS*/ FROM profiles p /*WHERE_CLAUSE*/ /*ORDER_BY*/ /*LIMIT_CLAUSE*/`;
+const jsonHelpers = dialectHelpers('sqlite');
+const PROFILES_MAPPER = {
+  id: 'p.id',
+  city: jsonHelpers.jsonPath('p.data', ['address', 'city']),
+  age: jsonHelpers.jsonPath('p.data', ['age'], { type: 'number' }),
+  nickname: jsonHelpers.jsonPath('p.data', ['nickname']),
+  zip: jsonHelpers.jsonPath('p.data', ['zip']),
+  firstTag: jsonHelpers.jsonPath('p.data', ['tags', 0]),
+};
+
 const USERS_BASE = `SELECT /*SELECT_COLUMNS*/ FROM users /*WHERE_CLAUSE*/ /*ORDER_BY*/ /*LIMIT_CLAUSE*/`;
 const EVENTS_BASE = `SELECT /*SELECT_COLUMNS*/ FROM events e /*WHERE_CLAUSE*/ /*ORDER_BY*/ /*LIMIT_CLAUSE*/`;
 const EVENTS_MAPPER = {
@@ -125,6 +164,11 @@ function openDb() {
   insertRows('users', Object.keys(USERS[0]), USERS);
   insertEvents(EVENTS);
   insertRows('orders', ['id', 'user_id', 'amount'], ORDERS);
+  insertRows(
+    'profiles',
+    ['id', 'data'],
+    PROFILES.map((p) => ({ id: p.id, data: JSON.stringify(p.data) })),
+  );
 }
 
 /** Runs a query; rows are copied to plain objects for clean equality checks. */
@@ -513,6 +557,136 @@ describe.skipIf(!sqlite)('SQLite integration', () => {
       // For contrast: offset page 2 now repeats the last three rows of page 1
       const offset = qb().paginate(2, 5).build();
       expect(ids(all(offset.searchQuery, offset.params)).slice(0, 3)).toEqual(expected.slice(2, 5));
+    });
+  });
+
+  describe('JSON paths (dialectHelpers().jsonPath in a columnMapper)', () => {
+    const runProfiles = (opts: Partial<BuildOptions>) => {
+      const result = buildQueries({
+        baseQueryTemplate: PROFILES_BASE,
+        dialect: 'sqlite',
+        columnMapper: PROFILES_MAPPER,
+        selectColumns: ['id'],
+        sortBy: [{ key: 'id', direction: 'ASC' }],
+        ...opts,
+      });
+      return { result, rows: all(result.searchQuery, result.params), count: countOf(result) };
+    };
+
+    const CASES: [string, Criteria, (p: ProfileRow) => boolean][] = [
+      ['EQ on nested text is case-sensitive', { key: 'city', operation: 'EQ', value: 'Pune' }, (p) => p.city === 'Pune'],
+      [
+        'LIKE with ignoreCase',
+        { key: 'city', operation: 'LIKE', value: '%PUNE%', ignoreCase: true },
+        (p) => (p.city ?? '').toLowerCase().includes('pune'),
+      ],
+      ['EQ text against a JSON number', { key: 'zip', operation: 'EQ', value: '411001' }, (p) => p.zip === '411001'],
+      // As text, '9' > '30' and '45' is a string; as a number neither is true
+      ['GT on a number', { key: 'age', operation: 'GT', value: 30 }, (p) => p.age > 30],
+      ['LTE on a number', { key: 'age', operation: 'LTE', value: 30 }, (p) => p.age <= 30],
+      [
+        'BETWEEN on a number is half-open [30, 34)',
+        { key: 'age', operation: 'BETWEEN', value: [30, 34] },
+        (p) => p.age >= 30 && p.age < 34,
+      ],
+      ['IN on an array element', { key: 'firstTag', operation: 'IN', value: ['dev', 'admin'] }, (p) => ['dev', 'admin'].includes(p.firstTag!)],
+      ['NULL: a JSON null and a missing key are both NULL', { key: 'nickname', operation: 'NULL' }, (p) => p.nickname === null],
+      ['NOT_NULL', { key: 'nickname', operation: 'NOT_NULL' }, (p) => p.nickname !== null],
+      ['NULL on a missing nested key', { key: 'city', operation: 'NULL' }, (p) => p.city === null],
+      ['NULL on an index past the end of an array', { key: 'firstTag', operation: 'NULL' }, (p) => p.firstTag === null],
+    ];
+
+    test.each(CASES)('%s', (_name, criteria, predicate) => {
+      const expected = PROFILE_ROWS.filter(predicate).map((p) => p.id);
+      expect(expected.length).toBeGreaterThan(0); // guards against a vacuous fixture
+      expect(expected.length).toBeLessThan(PROFILE_ROWS.length);
+
+      const { rows, count } = runProfiles({ whereParams: [criteria] });
+
+      expect(ids(rows)).toEqual(expected);
+      expect(count).toBe(expected.length);
+    });
+
+    test('fixture: the number cases would give other rows if compared as text', () => {
+      const asText = PROFILES.filter((p) => String(p.data.age) > '30').map((p) => p.id);
+      const asNumber = PROFILE_ROWS.filter((p) => p.age > 30).map((p) => p.id);
+      expect(asText).not.toEqual(asNumber);
+    });
+
+    test('select returns the extracted values: text as strings, numbers as numbers', () => {
+      const { rows } = runProfiles({ selectColumns: ['id', 'city', 'age', 'nickname', 'zip', 'firstTag'] });
+      expect(rows).toEqual(PROFILE_ROWS);
+    });
+
+    test('JSON keys combine with text search and where; params stay aligned', () => {
+      const { rows, count, result } = runProfiles({
+        textSearchParams: [
+          { key: 'city', operation: 'LIKE', value: '%une%' },
+          { key: 'firstTag', operation: 'EQ', value: 'ops' },
+        ],
+        whereParams: [
+          { key: 'age', operation: 'GTE', value: 30 },
+          { key: 'id', operation: 'NEQ', value: 1 },
+        ],
+      });
+      const expected = PROFILE_ROWS.filter(
+        (p) => ((p.city ?? '').includes('une') || p.firstTag === 'ops') && p.age >= 30 && p.id !== 1,
+      ).map((p) => p.id);
+
+      expect(expected).toEqual([3, 5, 6]);
+      expect(ids(rows)).toEqual(expected);
+      expect(count).toBe(3);
+      expect(result.params).toEqual(['%une%', 'ops', 30, 1]);
+    });
+
+    test('ORDER BY a number with offset pagination sorts numerically', () => {
+      const sortBy: SortCriteria[] = [
+        { key: 'age', direction: 'DESC' },
+        { key: 'id', direction: 'ASC' },
+      ];
+      const expectedPages = chunk(sortLike(PROFILE_ROWS, sortBy).map((p) => p.id), 2);
+      expect(expectedPages).toEqual([[3, 1], [5, 2], [6, 4]]);
+
+      expectedPages.forEach((expected, i) => {
+        const { rows, count } = runProfiles({ sortBy, page: i + 1, size: 2 });
+        expect(ids(rows)).toEqual(expected);
+        expect(count).toBe(PROFILE_ROWS.length);
+      });
+    });
+
+    test('ORDER BY text', () => {
+      const sortBy: SortCriteria[] = [
+        { key: 'city', direction: 'ASC' },
+        { key: 'id', direction: 'DESC' },
+      ];
+      const withCity = PROFILE_ROWS.filter((p) => p.city !== null);
+      const { rows } = runProfiles({ sortBy, whereParams: [{ key: 'city', operation: 'NOT_NULL' }] });
+
+      expect(ids(rows)).toEqual(sortLike(withCity, sortBy).map((p) => p.id));
+      expect(ids(rows)).toEqual([2, 5, 6, 1, 3]);
+    });
+
+    test('cursor pagination on a JSON number key with ties and a fraction', () => {
+      const sortBy: SortCriteria[] = [
+        { key: 'age', direction: 'DESC' },
+        { key: 'id', direction: 'ASC' },
+      ];
+      const expected = sortLike(PROFILE_ROWS, sortBy).map((p) => p.id);
+      const build = (cursor: CursorPagination) =>
+        new QueryBuilder('sqlite')
+          .baseQuery(PROFILES_BASE)
+          .columnMapper(PROFILES_MAPPER)
+          .select(['id', 'age'])
+          .orderBy(sortBy)
+          .cursorPaginate(2, cursor)
+          .build();
+
+      const { forward, backward, totals } = walkCursor(build);
+
+      expect(forward).toEqual(chunk(expected, 2)); // the 30/30 tie is split across pages 2 and 3
+      expect(forward).toEqual([[3, 1], [5, 2], [6, 4]]);
+      expect(backward).toEqual(forward.slice(0, -1));
+      expect(totals.every((t) => t === PROFILE_ROWS.length)).toBe(true);
     });
   });
 
